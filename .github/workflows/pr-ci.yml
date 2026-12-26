@@ -1,0 +1,68 @@
+name: Project PR CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-pr-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Project PR CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 检出待合并的提交
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 校验提交与项目内容
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # 交叉核对技能元数据、参考文档和历史验证清单，不调用外部项目。
+          python3 -I - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          for folder in ("tests", "tools"):
+              for file in Path(folder).glob("*.py"):
+                  compile(file.read_bytes(), str(file), "exec")
+          skill = Path("SKILL.md").read_text(encoding="utf-8")
+          parts = skill.split("---\n", 2)
+          if len(parts) != 3 or parts[0] or not re.search(r"(?m)^name:\s*project-documentation\s*$", parts[1]):
+              raise SystemExit("技能名称或头部格式不正确")
+          if not re.search(r"(?m)^description:\s*Use when\s+", parts[1]):
+              raise SystemExit("技能头部缺少使用条件")
+          if "$project-documentation" not in Path("agents/openai.yaml").read_text(encoding="utf-8"):
+              raise SystemExit("入口元数据未引用本技能")
+          links = set(re.findall(r"\]\((references/[^)#]+)(?:#[^)]*)?\)", skill))
+          if not links or not all(Path(v).is_file() for v in links):
+              raise SystemExit("参考文档缺失或索引失效")
+          corpus = json.loads(Path("tests/project-corpus.json").read_text())["projects"]
+          report = json.loads(Path("docs/verification/百项目文档实现一致性结果-20260927.json").read_text())
+          sources = {"docs", "implementation", "configuration", "tests_or_generated_authority"}
+          if any(not sources <= set(p["sources"]) for p in corpus):
+              raise SystemExit("清单的多源证据类型不完整")
+
+          def snapshots(records):
+              indexed = {p["repo"]: p["commit"] for p in records}
+              if len(indexed) < 100 or len(indexed) != len(records):
+                  raise SystemExit("项目数量不足或仓库重复")
+              if not all(re.fullmatch(r"[0-9a-f]{40}", value) for value in indexed.values()):
+                  raise SystemExit("清单中存在非完整提交 SHA")
+              return indexed
+
+          if report["project_count"] != len(corpus) or snapshots(corpus) != snapshots(report["results"]):
+              raise SystemExit("验证报告与源清单的项目或提交不一致")
+          print(f"已核验 {len(corpus)} 个项目的固定提交及 {len(links)} 个参考文档")
+          PY
